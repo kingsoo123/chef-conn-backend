@@ -24,7 +24,7 @@ export const HOST_PLANS: PlanDefinition[] = [
     id: 'starter',
     name: 'Regular',
     description: 'Discover verified chefs and send booking requests.',
-    prices: { monthly: 1, quarterly: 1, annually: 1 },
+    prices: { monthly: 100, quarterly: 100, annually: 100 },
   },
   {
     id: 'pro',
@@ -45,7 +45,7 @@ export const CHEF_PLANS: PlanDefinition[] = [
     id: 'starter',
     name: 'Regular',
     description: 'List your profile and receive booking requests.',
-    prices: { monthly: 1, quarterly: 1, annually: 1 },
+    prices: { monthly: 100, quarterly: 100, annually: 100 },
   },
   {
     id: 'pro',
