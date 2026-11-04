@@ -21,6 +21,8 @@ const MIGRATION_FILES = [
   '015_restore_ngn_pricing.sql',
   '016_subscriptions.sql',
   '017_activity_events_and_admin.sql',
+  '018_password_reset_tokens.sql',
+  '019_payment_channel.sql',
 ];
 
 function loadEnvFiles() {

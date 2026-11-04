@@ -1,7 +1,14 @@
-import { Injectable } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, LessThan, Repository } from 'typeorm';
+import { randomBytes } from 'node:crypto';
 import { ActivityService } from '../activity/activity.service';
+import { AuthService } from '../auth/auth.service';
+import { BillingService } from '../billing/billing.service';
 import { ActivityEvent } from '../activity/activity-event.entity';
 import { Subscription } from '../billing/subscription.entity';
 import { Booking } from '../bookings/booking.entity';
@@ -50,6 +57,8 @@ export class AdminService {
     private readonly usersRepository: Repository<User>,
     @InjectRepository(ChefProfile)
     private readonly chefProfilesRepository: Repository<ChefProfile>,
+    private readonly authService: AuthService,
+    private readonly billingService: BillingService,
   ) {}
 
   async getOverview() {
@@ -203,6 +212,124 @@ export class AdminService {
     };
   }
 
+  async hardDeleteUser(
+    userId: string,
+    actor: { id: string; email?: string },
+  ) {
+    if (userId === actor.id) {
+      throw new ForbiddenException('You cannot delete your own account');
+    }
+
+    const snapshot = await this.dataSource.transaction(async (manager) => {
+      const user = await manager.findOne(User, { where: { id: userId } });
+
+      if (!user) {
+        throw new NotFoundException('User not found');
+      }
+
+      if (user.role === 'admin') {
+        throw new ForbiddenException('Admin accounts cannot be deleted');
+      }
+
+      const chefProfile = await manager.findOne(ChefProfile, {
+        where: { userId: user.id },
+      });
+
+      const hostBookings = await manager
+        .createQueryBuilder()
+        .delete()
+        .from(Booking)
+        .where('LOWER(host_email) = LOWER(:email)', { email: user.email })
+        .execute();
+
+      const subscriptions = await manager
+        .createQueryBuilder()
+        .delete()
+        .from(Subscription)
+        .where('user_id = :userId', { userId: user.id })
+        .execute();
+
+      await manager
+        .createQueryBuilder()
+        .delete()
+        .from(ActivityEvent)
+        .where('actor_user_id = :userId', { userId: user.id })
+        .execute();
+
+      await manager.delete(User, { id: user.id });
+
+      return {
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role,
+        chefProfileId: chefProfile?.id ?? null,
+        removedHostBookings: hostBookings.affected ?? 0,
+        removedSubscriptions: subscriptions.affected ?? 0,
+      };
+    });
+
+    await this.activityService.record({
+      type: 'user_deleted',
+      source: 'admin',
+      actorUserId: actor.id,
+      actorEmail: actor.email ?? null,
+      title: 'User hard-deleted',
+      summary: `${snapshot.firstName} ${snapshot.lastName} (${snapshot.email}) was permanently removed`,
+      payload: snapshot,
+    });
+
+    return {
+      deleted: true,
+      user: snapshot,
+    };
+  }
+
+  async resetUserPassword(
+    userId: string,
+    actor: { id: string; email?: string },
+  ) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    if (user.role === 'admin') {
+      throw new ForbiddenException('Admin passwords cannot be reset here');
+    }
+
+    const temporaryPassword = generateTemporaryPassword();
+    await this.authService.setPasswordForUser(user.id, temporaryPassword);
+
+    await this.activityService.record({
+      type: 'password_reset',
+      source: 'admin',
+      actorUserId: actor.id,
+      actorEmail: actor.email ?? null,
+      title: 'Password reset by admin',
+      summary: `A temporary password was issued for ${user.email}`,
+      payload: {
+        userId: user.id,
+        email: user.email,
+        role: user.role,
+      },
+    });
+
+    return {
+      reset: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role,
+      },
+      temporaryPassword,
+    };
+  }
+
   async listChefs(query: {
     status?: string;
     limit?: number;
@@ -333,6 +460,8 @@ export class AdminService {
 
   async listRecentPayments(limit = 50) {
     const safeLimit = Math.min(Math.max(limit, 1), 200);
+    await this.billingService.fillMissingPaymentChannels(20);
+
     const subscriptions = await this.subscriptionsRepository.find({
       order: { createdAt: 'DESC' },
       take: safeLimit,
@@ -350,6 +479,7 @@ export class AdminService {
         currency: subscription.currency,
         status: subscription.status,
         txRef: subscription.txRef,
+        paymentChannel: subscription.paymentChannel,
         paidAt: subscription.paidAt,
         createdAt: subscription.createdAt,
       })),
@@ -359,4 +489,10 @@ export class AdminService {
   private abandonedCutoff() {
     return new Date(Date.now() - ABANDONED_PAYMENT_MINUTES * 60 * 1000);
   }
+}
+
+function generateTemporaryPassword() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = randomBytes(12);
+  return Array.from(bytes, (byte) => alphabet[byte % alphabet.length]).join('');
 }

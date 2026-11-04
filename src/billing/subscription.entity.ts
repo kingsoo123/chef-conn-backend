@@ -59,6 +59,9 @@ export class Subscription {
   @Column({ name: 'flw_flw_ref', type: 'varchar', nullable: true })
   flwFlwRef: string | null;
 
+  @Column({ name: 'payment_channel', type: 'varchar', nullable: true })
+  paymentChannel: string | null;
+
   @Column({ name: 'current_period_start', type: 'timestamptz', nullable: true })
   currentPeriodStart: Date | null;
 

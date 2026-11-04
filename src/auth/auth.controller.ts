@@ -12,7 +12,9 @@ import { ChefSignInDto } from './dto/chef-signin.dto';
 import { ChefSignOutDto } from './dto/chef-signout.dto';
 import { ChefSignupDto } from './dto/chef-signup.dto';
 import { ChefUpdateProfileRequestDto } from './dto/chef-update-profile.dto';
+import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { HostSignupDto } from './dto/host-signup.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
 import { ChefAuthGuard } from './guards/chef-auth.guard';
 import { CurrentUser } from '../supabase/decorators/current-user.decorator';
 
@@ -56,6 +58,18 @@ export class AuthController {
   @HttpCode(200)
   adminSignIn(@Body() dto: ChefSignInDto) {
     return this.authService.adminSignIn(dto);
+  }
+
+  @Post('password/forgot')
+  @HttpCode(200)
+  forgotPassword(@Body() dto: ForgotPasswordDto) {
+    return this.authService.requestPasswordReset(dto.email);
+  }
+
+  @Post('password/reset')
+  @HttpCode(200)
+  resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.authService.resetPasswordWithToken(dto);
   }
 
   @Get('session')

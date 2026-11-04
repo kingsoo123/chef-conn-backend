@@ -33,6 +33,8 @@ type FlutterwaveVerifyResponse = {
     amount?: number;
     currency?: string;
     status?: string;
+    payment_type?: string;
+    auth_model?: string;
     customer?: {
       email?: string;
       name?: string;

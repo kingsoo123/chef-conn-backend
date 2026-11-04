@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomUUID } from 'crypto';
-import { Repository } from 'typeorm';
+import { IsNull, Not, Repository } from 'typeorm';
 import { ActivityService } from '../activity/activity.service';
 import { User } from '../users/user.entity';
 import { CreateCheckoutDto } from './dto/checkout.dto';
@@ -153,6 +153,7 @@ export class BillingService {
         flwRef: verified.flw_ref ?? null,
         amount: verified.amount,
         currency: verified.currency,
+        paymentChannel: verified.payment_type ?? null,
       });
     }
 
@@ -184,6 +185,12 @@ export class BillingService {
     const amount = typeof data.amount === 'number' ? data.amount : undefined;
     const currency =
       typeof data.currency === 'string' ? data.currency : undefined;
+    const paymentChannel =
+      typeof data.payment_type === 'string'
+        ? data.payment_type
+        : typeof data.payment_channel === 'string'
+          ? data.payment_channel
+          : null;
 
     if (!txRef) {
       return { received: true, ignored: true };
@@ -200,6 +207,7 @@ export class BillingService {
         flwRef,
         amount,
         currency,
+        paymentChannel,
       });
       return { received: true, activated: true };
     }
@@ -218,6 +226,7 @@ export class BillingService {
     flwRef: string | null;
     amount?: number;
     currency?: string;
+    paymentChannel?: string | null;
   }) {
     const subscription = await this.subscriptionsRepository.findOne({
       where: { txRef: input.txRef },
@@ -228,6 +237,10 @@ export class BillingService {
     }
 
     if (subscription.status === 'active') {
+      if (input.paymentChannel && !subscription.paymentChannel) {
+        subscription.paymentChannel = input.paymentChannel;
+        await this.subscriptionsRepository.save(subscription);
+      }
       return this.toPublicSubscription(subscription);
     }
 
@@ -252,6 +265,7 @@ export class BillingService {
     subscription.status = 'active';
     subscription.flwTransactionId = input.transactionId;
     subscription.flwFlwRef = input.flwRef;
+    subscription.paymentChannel = input.paymentChannel ?? subscription.paymentChannel;
     subscription.paidAt = now;
     subscription.currentPeriodStart = now;
     subscription.currentPeriodEnd = addBillingPeriod(
@@ -356,6 +370,32 @@ export class BillingService {
     }
   }
 
+  async fillMissingPaymentChannels(limit = 20) {
+    const rows = await this.subscriptionsRepository.find({
+      where: {
+        paymentChannel: IsNull(),
+        flwTransactionId: Not(IsNull()),
+      },
+      take: limit,
+      order: { createdAt: 'DESC' },
+    });
+
+    for (const row of rows) {
+      if (!row.flwTransactionId) continue;
+      try {
+        const verified = await this.flutterwaveClient.verifyTransaction(
+          row.flwTransactionId,
+        );
+        if (verified.payment_type) {
+          row.paymentChannel = verified.payment_type;
+          await this.subscriptionsRepository.save(row);
+        }
+      } catch {
+        // Existing rows stay without a channel if Flutterwave cannot be reached.
+      }
+    }
+  }
+
   private toPublicSubscription(subscription: Subscription) {
     const plan = getPlan(
       subscription.audience as BillingAudience,
@@ -373,6 +413,7 @@ export class BillingService {
       amount: subscription.amount,
       currency: subscription.currency,
       txRef: subscription.txRef,
+      paymentChannel: subscription.paymentChannel,
       currentPeriodStart: subscription.currentPeriodStart,
       currentPeriodEnd: subscription.currentPeriodEnd,
       paidAt: subscription.paidAt,

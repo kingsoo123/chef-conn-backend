@@ -22,9 +22,9 @@ function withBilling(monthly: number): PlanPrices {
 export const HOST_PLANS: PlanDefinition[] = [
   {
     id: 'starter',
-    name: 'Starter',
+    name: 'Regular',
     description: 'Discover verified chefs and send booking requests.',
-    prices: withBilling(70000),
+    prices: { monthly: 1, quarterly: 1, annually: 1 },
   },
   {
     id: 'pro',
@@ -43,9 +43,9 @@ export const HOST_PLANS: PlanDefinition[] = [
 export const CHEF_PLANS: PlanDefinition[] = [
   {
     id: 'starter',
-    name: 'Starter',
+    name: 'Regular',
     description: 'List your profile and receive booking requests.',
-    prices: withBilling(50000),
+    prices: { monthly: 1, quarterly: 1, annually: 1 },
   },
   {
     id: 'pro',

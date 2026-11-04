@@ -11,9 +11,10 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { randomUUID } from 'node:crypto';
-import { DataSource, Repository } from 'typeorm';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { DataSource, IsNull, MoreThan, Repository } from 'typeorm';
 import { ActivityService } from '../activity/activity.service';
+import { Subscription } from '../billing/subscription.entity';
 import { ChefProfile } from '../chefs/chef-profile.entity';
 import { buildUniqueChefSlug } from '../chefs/slug.util';
 import { isSupabaseAuthConfigured } from '../config/supabase.config';
@@ -24,7 +25,11 @@ import { ChefSignOutDto } from './dto/chef-signout.dto';
 import { ChefSignupDto } from './dto/chef-signup.dto';
 import { ChefUpdateProfileRequestDto } from './dto/chef-update-profile.dto';
 import { HostSignupDto } from './dto/host-signup.dto';
+import { ResetPasswordDto } from './dto/reset-password.dto';
 import { createLocalAccessToken } from './local-token.service';
+import { PasswordResetToken } from './password-reset-token.entity';
+
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 const ADMIN_EMAIL = 'hello@zenithinnovation.com.ng';
 
@@ -38,6 +43,10 @@ export class AuthService {
     private readonly usersRepository: Repository<User>,
     @InjectRepository(ChefProfile)
     private readonly chefProfilesRepository: Repository<ChefProfile>,
+    @InjectRepository(PasswordResetToken)
+    private readonly resetTokensRepository: Repository<PasswordResetToken>,
+    @InjectRepository(Subscription)
+    private readonly subscriptionsRepository: Repository<Subscription>,
     private readonly dataSource: DataSource,
     @Optional()
     private readonly activityService: ActivityService | null,
@@ -171,6 +180,116 @@ export class AuthService {
     }
 
     return this.localAdminSignIn(email, dto.password);
+  }
+
+  async requestPasswordReset(rawEmail: string) {
+    const email = rawEmail.trim().toLowerCase();
+    const generic = {
+      message:
+        'If an account exists for that email, you can reset the password now.',
+    };
+
+    const user = await this.usersRepository.findOne({ where: { email } });
+
+    if (!user || user.role === 'admin') {
+      return generic;
+    }
+
+    const token = randomBytes(32).toString('hex');
+    const tokenHash = hashResetToken(token);
+    const expiresAt = new Date(Date.now() + RESET_TOKEN_TTL_MS);
+
+    await this.resetTokensRepository.update(
+      { userId: user.id, usedAt: IsNull() },
+      { usedAt: new Date() },
+    );
+
+    await this.resetTokensRepository.save(
+      this.resetTokensRepository.create({
+        userId: user.id,
+        tokenHash,
+        expiresAt,
+        usedAt: null,
+      }),
+    );
+
+    await this.recordAuthActivity({
+      type: 'password_reset_requested',
+      source: 'web',
+      user,
+      title: 'Password reset requested',
+      summary: `${user.email} requested a password reset`,
+    });
+
+    const frontendUrl = (
+      process.env.FRONTEND_URL ??
+      process.env.NEXT_PUBLIC_APP_URL ??
+      'http://localhost:3000'
+    ).replace(/\/$/, '');
+
+    if (process.env.NODE_ENV === 'production') {
+      return generic;
+    }
+
+    return {
+      ...generic,
+      resetUrl: `${frontendUrl}/reset-password?token=${token}`,
+    };
+  }
+
+  async resetPasswordWithToken(dto: ResetPasswordDto) {
+    if (dto.password !== dto.confirmPassword) {
+      throw new BadRequestException('Passwords do not match');
+    }
+
+    const tokenHash = hashResetToken(dto.token.trim());
+    const record = await this.resetTokensRepository.findOne({
+      where: {
+        tokenHash,
+        usedAt: IsNull(),
+        expiresAt: MoreThan(new Date()),
+      },
+    });
+
+    if (!record) {
+      throw new BadRequestException('This reset link is invalid or has expired');
+    }
+
+    const user = await this.setPasswordForUser(record.userId, dto.password);
+    record.usedAt = new Date();
+    await this.resetTokensRepository.save(record);
+
+    await this.recordAuthActivity({
+      type: 'password_reset',
+      source: 'web',
+      user,
+      title: 'Password reset',
+      summary: `${user.email} set a new password`,
+    });
+
+    return {
+      reset: true,
+      role: user.role,
+      signInPath: user.role === 'chef' ? '/chef/sign-in' : '/sign-in',
+    };
+  }
+
+  async setPasswordForUser(userId: string, password: string) {
+    const user = await this.usersRepository.findOne({ where: { id: userId } });
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    const passwordHash = await bcrypt.hash(password, 12);
+    await this.usersRepository.update({ id: user.id }, { passwordHash });
+
+    await this.resetTokensRepository.update(
+      { userId: user.id, usedAt: IsNull() },
+      { usedAt: new Date() },
+    );
+
+    return user;
   }
 
   async updateChefProfile(userId: string, dto: ChefUpdateProfileRequestDto) {
@@ -314,6 +433,8 @@ export class AuthService {
       throw new NotFoundException('Chef profile not found');
     }
 
+    await this.assertActiveSubscription(user);
+
     const { accessToken, expiresIn } = createLocalAccessToken({
       sub: user.id,
       email: user.email,
@@ -400,6 +521,8 @@ export class AuthService {
       throw new UnauthorizedException('Use chef sign in for chef accounts');
     }
 
+    await this.assertActiveSubscription(user);
+
     const { accessToken, expiresIn } = createLocalAccessToken({
       sub: user.id,
       email: user.email,
@@ -468,8 +591,43 @@ export class AuthService {
     };
   }
 
+  private async assertActiveSubscription(user: User) {
+    const audience = user.role === 'chef' ? 'chef' : 'host';
+    const now = new Date();
+
+    const active = await this.subscriptionsRepository
+      .createQueryBuilder('subscription')
+      .where('subscription.status = :status', { status: 'active' })
+      .andWhere('subscription.audience = :audience', { audience })
+      .andWhere(
+        '(subscription.userId = :userId OR LOWER(subscription.email) = :email)',
+        { userId: user.id, email: user.email },
+      )
+      .andWhere(
+        '(subscription.currentPeriodEnd IS NULL OR subscription.currentPeriodEnd > :now)',
+        { now },
+      )
+      .getOne();
+
+    if (active) {
+      return;
+    }
+
+    throw new ForbiddenException({
+      statusCode: 403,
+      code: 'SUBSCRIPTION_REQUIRED',
+      message: 'An active membership is required to sign in.',
+      checkoutPath: `/pricing?audience=${audience}`,
+    });
+  }
+
   private async recordAuthActivity(input: {
-    type: 'user_signed_in' | 'user_signed_up' | 'user_signed_out';
+    type:
+      | 'user_signed_in'
+      | 'user_signed_up'
+      | 'user_signed_out'
+      | 'password_reset_requested'
+      | 'password_reset';
     source: string;
     user: User;
     title: string;
@@ -521,6 +679,8 @@ export class AuthService {
     if (!chefProfile) {
       throw new NotFoundException('Chef profile not found');
     }
+
+    await this.assertActiveSubscription(user);
 
     return this.formatAuthResponse(user, chefProfile, {
       accessToken: session.access_token,
@@ -711,4 +871,8 @@ export class AuthService {
       return Boolean(existing);
     });
   }
+}
+
+function hashResetToken(token: string) {
+  return createHash('sha256').update(token).digest('hex');
 }

@@ -3,6 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ActivityModule } from '../activity/activity.module';
 import { ActivityEvent } from '../activity/activity-event.entity';
 import { AuthModule } from '../auth/auth.module';
+import { BillingModule } from '../billing/billing.module';
 import { Subscription } from '../billing/subscription.entity';
 import { Booking } from '../bookings/booking.entity';
 import { ChefProfile } from '../chefs/chef-profile.entity';
@@ -21,6 +22,7 @@ import { AdminService } from './admin.service';
     ]),
     ActivityModule,
     AuthModule,
+    BillingModule,
   ],
   controllers: [AdminController],
   providers: [AdminService],

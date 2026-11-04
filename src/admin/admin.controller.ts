@@ -1,4 +1,14 @@
-import { Controller, Get, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Delete,
+  Get,
+  HttpCode,
+  Param,
+  ParseUUIDPipe,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import { CurrentUser } from '../supabase/decorators/current-user.decorator';
 import { AdminAuthGuard } from '../auth/guards/admin-auth.guard';
 import { AdminService } from './admin.service';
@@ -35,6 +45,23 @@ export class AdminController {
       limit: limit ? Number(limit) : undefined,
       offset: offset ? Number(offset) : undefined,
     });
+  }
+
+  @Post('users/:userId/reset-password')
+  @HttpCode(200)
+  resetUserPassword(
+    @Param('userId', new ParseUUIDPipe()) userId: string,
+    @CurrentUser() actor: { id: string; email?: string },
+  ) {
+    return this.adminService.resetUserPassword(userId, actor);
+  }
+
+  @Delete('users/:userId')
+  deleteUser(
+    @Param('userId', new ParseUUIDPipe()) userId: string,
+    @CurrentUser() actor: { id: string; email?: string },
+  ) {
+    return this.adminService.hardDeleteUser(userId, actor);
   }
 
   @Get('chefs')
