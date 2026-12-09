@@ -997,19 +997,22 @@ export class AuthService {
       }),
     );
 
-    await this.emailService.sendSignupOtp(user.email, code);
+    const sendResult = await this.emailService.sendSignupOtp(user.email, code);
 
     const extras: {
       yopmailInboxUrl?: string;
       devOtp?: string;
-    } = {};
+      emailDelivered?: boolean;
+    } = {
+      emailDelivered: sendResult.delivered,
+    };
 
     const yopmailUrl = yopmailInboxUrl(user.email);
     if (yopmailUrl) {
       extras.yopmailInboxUrl = yopmailUrl;
     }
 
-    if (process.env.NODE_ENV !== 'production') {
+    if (!sendResult.delivered && process.env.NODE_ENV !== 'production') {
       extras.devOtp = code;
     }
 

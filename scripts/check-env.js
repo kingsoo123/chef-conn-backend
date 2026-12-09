@@ -47,6 +47,9 @@ const hasSupabaseKey =
   Boolean(env.SUPABASE_SERVICE_ROLE_KEY?.trim()) ||
   Boolean(env.SUPABASE_ANON_KEY?.trim());
 
+const hasEmailDelivery =
+  Boolean(env.SMTP_HOST?.trim()) || Boolean(env.RESEND_API_KEY?.trim());
+
 if (hasSupabaseKey) {
   console.log('Environment check passed. Starting backend with Supabase auth...\n');
 } else {
@@ -55,5 +58,14 @@ if (hasSupabaseKey) {
   );
   console.log(
     'Tip: add SUPABASE_SERVICE_ROLE_KEY later for production-style auth.\n',
+  );
+}
+
+if (!hasEmailDelivery) {
+  console.log(
+    'Email OTP: SMTP_HOST or RESEND_API_KEY is not set — codes will NOT arrive at YOPmail.',
+  );
+  console.log(
+    '  Local dev: the verify screen shows the code. For real YOPmail delivery, set SMTP (e.g. Brevo) or RESEND_API_KEY.\n',
   );
 }

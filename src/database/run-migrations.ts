@@ -24,6 +24,7 @@ const MIGRATION_FILES = [
   '018_password_reset_tokens.sql',
   '019_payment_channel.sql',
   '020_email_verification.sql',
+  '021_seed_seven_chef_accounts.sql',
 ];
 
 function loadEnvFiles() {

@@ -2,6 +2,12 @@ import { Injectable, Logger } from '@nestjs/common';
 import * as nodemailer from 'nodemailer';
 import type Transporter from 'nodemailer/lib/mailer';
 
+export type SendSignupOtpResult = {
+  delivered: boolean;
+  channel: 'smtp' | 'resend' | 'none';
+  error?: string;
+};
+
 @Injectable()
 export class EmailService {
   private readonly logger = new Logger(EmailService.name);
@@ -31,9 +37,7 @@ export class EmailService {
     return this.transporter;
   }
 
-  async sendSignupOtp(to: string, code: string): Promise<boolean> {
-    const from =
-      process.env.SMTP_FROM?.trim() || 'Uber-chef <noreply@uber-chef.local>';
+  private buildMessage(code: string) {
     const subject = 'Your Uber-chef verification code';
     const text = [
       `Your verification code is ${code}.`,
@@ -44,22 +48,67 @@ export class EmailService {
       'If you did not sign up, you can ignore this email.',
     ].join('\n');
 
-    const transporter = this.getTransporter();
+    return { subject, text };
+  }
 
+  async sendSignupOtp(to: string, code: string): Promise<SendSignupOtpResult> {
+    const { subject, text } = this.buildMessage(code);
+
+    const resendKey = process.env.RESEND_API_KEY?.trim();
+    if (resendKey) {
+      const from =
+        process.env.RESEND_FROM?.trim() ||
+        process.env.SMTP_FROM?.trim() ||
+        'Uber-chef <onboarding@resend.dev>';
+
+      try {
+        const response = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from,
+            to: [to],
+            subject,
+            text,
+          }),
+        });
+
+        if (!response.ok) {
+          const body = await response.text();
+          throw new Error(body || `Resend HTTP ${response.status}`);
+        }
+
+        this.logger.log(`OTP email sent to ${to} via Resend`);
+        return { delivered: true, channel: 'resend' };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Resend failed';
+        this.logger.error(`Resend OTP failed for ${to}: ${message}`);
+        return { delivered: false, channel: 'resend', error: message };
+      }
+    }
+
+    const transporter = this.getTransporter();
     if (!transporter) {
       this.logger.warn(
-        `SMTP not configured — OTP for ${to}: ${code} (set SMTP_HOST to deliver to YOPmail and other inboxes)`,
+        `Email not configured — OTP for ${to}: ${code} (set SMTP_HOST or RESEND_API_KEY to deliver to YOPmail)`,
       );
-      return false;
+      return { delivered: false, channel: 'none' };
     }
+
+    const from =
+      process.env.SMTP_FROM?.trim() || 'Uber-chef <noreply@uber-chef.local>';
 
     try {
       await transporter.sendMail({ from, to, subject, text });
-      return true;
+      this.logger.log(`OTP email sent to ${to} via SMTP`);
+      return { delivered: true, channel: 'smtp' };
     } catch (error) {
       const message = error instanceof Error ? error.message : 'send failed';
-      this.logger.error(`Failed to send OTP email to ${to}: ${message}`);
-      return false;
+      this.logger.error(`SMTP OTP failed for ${to}: ${message}`);
+      return { delivered: false, channel: 'smtp', error: message };
     }
   }
 }
