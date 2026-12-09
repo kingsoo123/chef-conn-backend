@@ -15,6 +15,7 @@ import { ChatModule } from './chat/chat.module';
 import { ChefsModule } from './chefs/chefs.module';
 import appConfig, { requireEnv } from './config/configuration';
 import { SupabaseModule } from './supabase/supabase.module';
+import { MailModule } from './mail/mail.module';
 
 @Module({
   imports: [
@@ -53,6 +54,7 @@ import { SupabaseModule } from './supabase/supabase.module';
       },
     }),
     SupabaseModule.register(),
+    MailModule,
     AuthModule,
     ChefsModule,
     ChatModule,

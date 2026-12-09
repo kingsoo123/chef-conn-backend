@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import * as bcrypt from 'bcrypt';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { DataSource, IsNull, MoreThan, Repository } from 'typeorm';
 import { ActivityService } from '../activity/activity.service';
 import { Subscription } from '../billing/subscription.entity';
@@ -28,8 +28,13 @@ import { HostSignupDto } from './dto/host-signup.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { createLocalAccessToken } from './local-token.service';
 import { PasswordResetToken } from './password-reset-token.entity';
+import { EmailVerificationOtp } from './email-verification-otp.entity';
+import { VerifyEmailOtpDto } from './dto/verify-email-otp.dto';
+import { ResendEmailOtpDto } from './dto/resend-email-otp.dto';
+import { EmailService } from '../mail/email.service';
 
 const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
+const EMAIL_OTP_TTL_MS = 15 * 60 * 1000;
 
 const ADMIN_EMAIL = 'hello@zenithinnovation.com.ng';
 
@@ -45,6 +50,9 @@ export class AuthService {
     private readonly chefProfilesRepository: Repository<ChefProfile>,
     @InjectRepository(PasswordResetToken)
     private readonly resetTokensRepository: Repository<PasswordResetToken>,
+    @InjectRepository(EmailVerificationOtp)
+    private readonly emailOtpsRepository: Repository<EmailVerificationOtp>,
+    private readonly emailService: EmailService,
     @InjectRepository(Subscription)
     private readonly subscriptionsRepository: Repository<Subscription>,
     private readonly dataSource: DataSource,
@@ -234,6 +242,83 @@ export class AuthService {
     return {
       ...generic,
       resetUrl: `${frontendUrl}/reset-password?token=${token}`,
+    };
+  }
+
+  async verifyEmailOtp(dto: VerifyEmailOtpDto) {
+    if (isSupabaseAuthConfigured()) {
+      throw new BadRequestException(
+        'Email verification is not required in this environment',
+      );
+    }
+
+    const email = dto.email.trim().toLowerCase();
+    const user = await this.usersRepository.findOne({ where: { email } });
+
+    if (!user) {
+      throw new BadRequestException('Invalid verification code');
+    }
+
+    if (user.emailVerifiedAt) {
+      return this.createSessionAfterVerification(user);
+    }
+
+    const codeHash = hashOtpCode(dto.code.trim());
+    const otp = await this.emailOtpsRepository.findOne({
+      where: {
+        userId: user.id,
+        codeHash,
+        usedAt: IsNull(),
+        expiresAt: MoreThan(new Date()),
+      },
+    });
+
+    if (!otp) {
+      throw new BadRequestException('Invalid or expired verification code');
+    }
+
+    otp.usedAt = new Date();
+    user.emailVerifiedAt = new Date();
+
+    await this.dataSource.transaction(async (manager) => {
+      await manager.save(otp);
+      await manager.save(user);
+    });
+
+    await this.recordAuthActivity({
+      type: 'user_signed_up',
+      source: 'web',
+      user,
+      title: 'Email verified',
+      summary: `${user.email} verified their email`,
+    });
+
+    return this.createSessionAfterVerification(user);
+  }
+
+  async resendEmailOtp(dto: ResendEmailOtpDto) {
+    if (isSupabaseAuthConfigured()) {
+      throw new BadRequestException(
+        'Email verification is not required in this environment',
+      );
+    }
+
+    const email = dto.email.trim().toLowerCase();
+    const user = await this.usersRepository.findOne({ where: { email } });
+
+    const generic = {
+      message: 'If that account needs verification, a new code has been sent.',
+    };
+
+    if (!user || user.emailVerifiedAt) {
+      return generic;
+    }
+
+    const devPayload = await this.issueEmailVerificationOtp(user);
+
+    return {
+      ...generic,
+      ...devPayload,
     };
   }
 
@@ -433,6 +518,8 @@ export class AuthService {
       throw new NotFoundException('Chef profile not found');
     }
 
+    this.assertEmailVerified(user);
+
     await this.assertActiveSubscription(user);
 
     const { accessToken, expiresIn } = createLocalAccessToken({
@@ -477,27 +564,33 @@ export class AuthService {
       role: 'host',
     });
 
+    user.emailVerifiedAt = null;
     await this.usersRepository.save(user);
-
-    const { accessToken, expiresIn } = createLocalAccessToken({
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-    });
 
     await this.recordAuthActivity({
       type: 'user_signed_up',
       source: 'web',
       user,
       title: 'Host signed up',
-      summary: `${user.email} created a host account`,
+      summary: `${user.email} created a host account (email pending verification)`,
     });
 
-    return this.formatHostAuthResponse(user, {
-      accessToken,
-      refreshToken: null,
-      expiresIn,
-    });
+    const devPayload = await this.issueEmailVerificationOtp(user);
+
+    return {
+      verificationRequired: true,
+      email: user.email,
+      role: user.role,
+      message: 'Enter the 6-digit code sent to your email to finish signup.',
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
+        role: user.role,
+      },
+      ...devPayload,
+    };
   }
 
   private async localHostSignIn(email: string, password: string) {
@@ -520,6 +613,8 @@ export class AuthService {
     if (user.role !== 'host') {
       throw new UnauthorizedException('Use chef sign in for chef accounts');
     }
+
+    this.assertEmailVerified(user);
 
     await this.assertActiveSubscription(user);
 
@@ -728,18 +823,20 @@ export class AuthService {
       isAvailable: true,
     });
 
+    user.emailVerifiedAt = null;
+
     await this.dataSource.transaction(async (manager) => {
       await manager.save(user);
       await manager.save(chefProfile);
     });
 
-    const { accessToken, expiresIn } = createLocalAccessToken({
-      sub: user.id,
-      email: user.email,
-      role: user.role,
-    });
+    const devPayload = await this.issueEmailVerificationOtp(user);
 
     return {
+      verificationRequired: true,
+      email: user.email,
+      role: user.role,
+      message: 'Enter the 6-digit code sent to your email to finish signup.',
       user: {
         id: user.id,
         email: user.email,
@@ -751,11 +848,7 @@ export class AuthService {
         displayName: chefProfile.displayName,
         status: chefProfile.status,
       },
-      session: {
-        accessToken,
-        refreshToken: null,
-        expiresIn,
-      },
+      ...devPayload,
     };
   }
 
@@ -871,8 +964,113 @@ export class AuthService {
       return Boolean(existing);
     });
   }
+
+  private assertEmailVerified(user: User) {
+    if (user.emailVerifiedAt) {
+      return;
+    }
+
+    throw new ForbiddenException({
+      statusCode: 403,
+      code: 'EMAIL_NOT_VERIFIED',
+      message: 'Verify your email before signing in.',
+      email: user.email,
+    });
+  }
+
+  private async issueEmailVerificationOtp(user: User) {
+    const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+    const codeHash = hashOtpCode(code);
+    const expiresAt = new Date(Date.now() + EMAIL_OTP_TTL_MS);
+
+    await this.emailOtpsRepository.update(
+      { userId: user.id, usedAt: IsNull() },
+      { usedAt: new Date() },
+    );
+
+    await this.emailOtpsRepository.save(
+      this.emailOtpsRepository.create({
+        userId: user.id,
+        codeHash,
+        expiresAt,
+        usedAt: null,
+      }),
+    );
+
+    await this.emailService.sendSignupOtp(user.email, code);
+
+    const extras: {
+      yopmailInboxUrl?: string;
+      devOtp?: string;
+    } = {};
+
+    const yopmailUrl = yopmailInboxUrl(user.email);
+    if (yopmailUrl) {
+      extras.yopmailInboxUrl = yopmailUrl;
+    }
+
+    if (process.env.NODE_ENV !== 'production') {
+      extras.devOtp = code;
+    }
+
+    return extras;
+  }
+
+  private async createSessionAfterVerification(user: User) {
+    if (user.role === 'host') {
+      const { accessToken, expiresIn } = createLocalAccessToken({
+        sub: user.id,
+        email: user.email,
+        role: user.role,
+      });
+
+      return this.formatHostAuthResponse(user, {
+        accessToken,
+        refreshToken: null,
+        expiresIn,
+      });
+    }
+
+    if (user.role === 'chef') {
+      const chefProfile = await this.chefProfilesRepository.findOne({
+        where: { userId: user.id },
+      });
+
+      if (!chefProfile) {
+        throw new NotFoundException('Chef profile not found');
+      }
+
+      const { accessToken, expiresIn } = createLocalAccessToken({
+        sub: user.id,
+        email: user.email,
+        role: user.role,
+      });
+
+      return this.formatAuthResponse(user, chefProfile, {
+        accessToken,
+        refreshToken: null,
+        expiresIn,
+      });
+    }
+
+    throw new BadRequestException('Unsupported account type');
+  }
 }
 
 function hashResetToken(token: string) {
   return createHash('sha256').update(token).digest('hex');
+}
+
+function hashOtpCode(code: string) {
+  return createHash('sha256').update(code).digest('hex');
+}
+
+function yopmailInboxUrl(email: string): string | undefined {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized.endsWith('@yopmail.com')) {
+    return undefined;
+  }
+
+  const inbox = normalized.split('@')[0];
+  return `https://yopmail.com/wm?login=${encodeURIComponent(inbox)}`;
 }

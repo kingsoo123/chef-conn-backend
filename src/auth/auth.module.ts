@@ -7,6 +7,7 @@ import { User } from '../users/user.entity';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { PasswordResetToken } from './password-reset-token.entity';
+import { EmailVerificationOtp } from './email-verification-otp.entity';
 import { AdminAuthGuard } from './guards/admin-auth.guard';
 import { ChefAuthGuard } from './guards/chef-auth.guard';
 import { OptionalAuthGuard } from './guards/optional-auth.guard';
@@ -17,6 +18,7 @@ import { OptionalAuthGuard } from './guards/optional-auth.guard';
       User,
       ChefProfile,
       PasswordResetToken,
+      EmailVerificationOtp,
       Subscription,
     ]),
     forwardRef(() => ActivityModule),
